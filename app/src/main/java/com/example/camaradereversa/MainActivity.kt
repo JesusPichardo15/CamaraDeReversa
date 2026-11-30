@@ -51,15 +51,28 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.PatternMatcher
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -163,6 +176,21 @@ private fun readHeaderLine(input: InputStream): String? {
     return sb.toString()
 }
 
+private fun findWifiNetwork(context: Context): Network? {
+    val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+    val activeNet = connectivityManager.activeNetwork
+    if (activeNet != null) {
+        val caps = connectivityManager.getNetworkCapabilities(activeNet)
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+            return activeNet
+        }
+    }
+    return connectivityManager.allNetworks.firstOrNull { net ->
+        val caps = connectivityManager.getNetworkCapabilities(net)
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    }
+}
+
 @Composable
 fun MainCameraScreen() {
     val context = LocalContext.current
@@ -204,39 +232,178 @@ fun MainCameraScreen() {
         }
     }
 
-    // 1. Lector de bloques de alta velocidad para el stream MJPEG de la ESP32-S3
-    LaunchedEffect(usarCamaraLocal) {
+    var wifiNetworkState by remember { mutableStateOf<Network?>(null) }
+
+    // 0. Forzar que el tráfico de la app use la red Wi-Fi del ESP32 (Crucial para Samsung / Android 10+ cuando la Wi-Fi no tiene Internet)
+    DisposableEffect(context) {
+        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+        fun updateWifiNetwork(network: Network?) {
+            if (network == null) {
+                wifiNetworkState = null
+                try { connectivityManager?.bindProcessToNetwork(null) } catch (_: Exception) {}
+                return
+            }
+            val caps = connectivityManager?.getNetworkCapabilities(network)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                Log.d("CamaraDeReversa", "Vinculando proceso a red Wi-Fi: $network")
+                wifiNetworkState = network
+                try { connectivityManager.bindProcessToNetwork(network) } catch (_: Exception) {}
+            }
+        }
+
+        connectivityManager?.activeNetwork?.let { activeNet ->
+            updateWifiNetwork(activeNet)
+        }
+
+        connectivityManager?.allNetworks?.forEach { net ->
+            val caps = connectivityManager.getNetworkCapabilities(net)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                updateWifiNetwork(net)
+            }
+        }
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                super.onAvailable(network)
+                Log.d("CamaraDeReversa", "Red Wi-Fi disponible: $network")
+                updateWifiNetwork(network)
+            }
+
+            override fun onLost(network: Network) {
+                super.onLost(network)
+                Log.d("CamaraDeReversa", "Red Wi-Fi perdida: $network")
+                if (connectivityManager?.boundNetworkForProcess == network || wifiNetworkState == network) {
+                    wifiNetworkState = null
+                    try { connectivityManager?.bindProcessToNetwork(null) } catch (_: Exception) {}
+                }
+            }
+        }
+
+        val requestBuilder = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+        try {
+            val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val connectedSsid = try {
+                @Suppress("DEPRECATION")
+                wifiManager?.connectionInfo?.ssid?.replace("\"", "")?.trim()
+            } catch (_: SecurityException) {
+                null
+            }
+
+            if (!connectedSsid.isNullOrEmpty() && connectedSsid != "<unknown ssid>") {
+                Log.d("CamaraDeReversa", "Configurando WifiNetworkSpecifier para SSID: $connectedSsid")
+                val specifier = WifiNetworkSpecifier.Builder()
+                    .setSsid(connectedSsid)
+                    .build()
+                requestBuilder.setNetworkSpecifier(specifier)
+            }
+        } catch (e: Exception) {
+            Log.w("CamaraDeReversa", "Error creando WifiNetworkSpecifier", e)
+        }
+
+        val request = requestBuilder.build()
+
+        try {
+            connectivityManager?.requestNetwork(request, callback)
+        } catch (e: Exception) {
+            Log.e("CamaraDeReversa", "Error en requestNetwork con WifiNetworkSpecifier, usando fallback", e)
+            try {
+                val fallbackRequest = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                connectivityManager?.requestNetwork(fallbackRequest, callback)
+            } catch (e2: Exception) {
+                Log.e("CamaraDeReversa", "Error al registrar fallback NetworkCallback", e2)
+            }
+        }
+
+        onDispose {
+            try {
+                connectivityManager?.unregisterNetworkCallback(callback)
+                connectivityManager?.bindProcessToNetwork(null)
+            } catch (_: Exception) {}
+        }
+    }
+
+    // 1. Lector de bloques de alta velocidad para el stream MJPEG de la ESP32-S3 usando Socket directo
+    LaunchedEffect(usarCamaraLocal, wifiNetworkState) {
         if (!usarCamaraLocal) {
-            val client = OkHttpClient.Builder()
-                .readTimeout(0, TimeUnit.MILLISECONDS)
-                .build()
-            val request = Request.Builder().url(urlStreamEsp32).build()
-            val reusableBuffer = ByteArray(256 * 1024)
+            val candidateEndpoints = listOf(
+                Pair(80, "/stream"),
+                Pair(81, "/stream"),
+                Pair(81, "/"),
+                Pair(80, "/")
+            )
+            val reusableBuffer = ByteArray(512 * 1024)
 
             while (isActive) {
                 withContext(Dispatchers.IO) {
-                    try {
-                        client.newCall(request).execute().use { response ->
-                            val body = response.body ?: return@use
-                            val dataInput = DataInputStream(BufferedInputStream(body.byteStream(), 32768))
+                    val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val wifiNet = wifiNetworkState ?: findWifiNetwork(context)
+                    if (wifiNet != null) {
+                        try {
+                            connectivityManager?.bindProcessToNetwork(wifiNet)
+                        } catch (_: Exception) {}
+                    }
+
+                    var connected = false
+
+                    for (endpoint in candidateEndpoints) {
+                        if (!isActive) break
+                        var socket: Socket? = null
+                        try {
+                            socket = Socket()
+                            if (wifiNet != null) {
+                                try { wifiNet.bindSocket(socket) } catch (_: Exception) {}
+                            }
+                            socket.connect(InetSocketAddress("192.168.4.1", endpoint.first), 5000)
+
+                            val writer = socket.getOutputStream()
+                            val requestStr = "GET ${endpoint.second} HTTP/1.1\r\nHost: 192.168.4.1\r\nConnection: close\r\n\r\n"
+                            writer.write(requestStr.toByteArray(Charsets.US_ASCII))
+                            writer.flush()
+
+                            val dataInput = DataInputStream(BufferedInputStream(socket.getInputStream(), 65536))
+
+                            val statusLine = readHeaderLine(dataInput) ?: continue
+                            if (!statusLine.contains("200")) {
+                                Log.w("CamaraDeReversa", "Respuesta HTTP no exitosa en puerto ${endpoint.first}${endpoint.second}: $statusLine")
+                                continue
+                            }
+
+                            Log.d("CamaraDeReversa", "¡Stream Socket conectado exitosamente en puerto ${endpoint.first}${endpoint.second}!")
+                            connected = true
 
                             var frameCount = 0
                             var lastFpsTime = SystemClock.elapsedRealtime()
 
                             while (isActive) {
-                                val line = readHeaderLine(dataInput) ?: break
-                                if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                                    val length = line.substringAfter(":").trim().toIntOrNull() ?: continue
-                                    if (length !in 100..reusableBuffer.size) continue
+                                var contentLength = -1
+                                while (isActive) {
+                                    val line = readHeaderLine(dataInput) ?: break
+                                    if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                        contentLength = line.substringAfter(":").trim().toIntOrNull() ?: -1
+                                    }
+                                    if (line.isEmpty()) break
+                                }
 
-                                    while (isActive) {
-                                        val blank = readHeaderLine(dataInput) ?: break
-                                        if (blank.isEmpty()) break
+                                if (contentLength in 100..reusableBuffer.size) {
+                                    dataInput.readFully(reusableBuffer, 0, contentLength)
+
+                                    dataInput.mark(2)
+                                    val b1 = dataInput.read()
+                                    if (b1 == '\r'.code) {
+                                        val b2 = dataInput.read()
+                                        if (b2 != '\n'.code) dataInput.reset()
+                                    } else if (b1 != '\n'.code && b1 != -1) {
+                                        dataInput.reset()
                                     }
 
-                                    dataInput.readFully(reusableBuffer, 0, length)
-                                    val bitmap = BitmapFactory.decodeByteArray(reusableBuffer, 0, length)
-
+                                    val bitmap = BitmapFactory.decodeByteArray(reusableBuffer, 0, contentLength)
                                     if (bitmap != null) {
                                         frameCount++
                                         val now = SystemClock.elapsedRealtime()
@@ -249,39 +416,120 @@ fun MainCameraScreen() {
                                         currentFrame = bitmap
                                         detectorHelper.detectLiveStream(bitmap)
                                     }
+                                } else {
+                                    var bufferPos = 0
+                                    var prevByte = 0
+                                    var inJpeg = false
+
+                                    while (isActive && bufferPos < reusableBuffer.size) {
+                                        val b = dataInput.read()
+                                        if (b == -1) break
+
+                                        if (!inJpeg) {
+                                            if (prevByte == 0xFF && b == 0xD8) {
+                                                inJpeg = true
+                                                reusableBuffer[0] = 0xFF.toByte()
+                                                reusableBuffer[1] = 0xD8.toByte()
+                                                bufferPos = 2
+                                            }
+                                        } else {
+                                            reusableBuffer[bufferPos++] = b.toByte()
+                                            if (prevByte == 0xFF && b == 0xD9) {
+                                                break
+                                            }
+                                        }
+                                        prevByte = b
+                                    }
+
+                                    if (bufferPos > 100) {
+                                        val bitmap = BitmapFactory.decodeByteArray(reusableBuffer, 0, bufferPos)
+                                        if (bitmap != null) {
+                                            frameCount++
+                                            val now = SystemClock.elapsedRealtime()
+                                            if (now - lastFpsTime >= 1000L) {
+                                                videoFps = frameCount
+                                                frameCount = 0
+                                                lastFpsTime = now
+                                            }
+
+                                            currentFrame = bitmap
+                                            detectorHelper.detectLiveStream(bitmap)
+                                        }
+                                    }
                                 }
                             }
+                        } catch (e: Exception) {
+                            Log.e("CamaraDeReversa", "Error en Socket stream (${endpoint.first}${endpoint.second}): ${e.message}")
+                        } finally {
+                            try { socket?.close() } catch (_: Exception) {}
                         }
-                    } catch (_: Exception) {
-                        videoFps = 0
+                        if (connected) break
                     }
                 }
-                delay(250)
+                delay(1000)
             }
         }
     }
 
-    // 2. Consulta de distancia del sensor ultrasónico cada 1 segundo (puerto 81)
-    LaunchedEffect(usarCamaraLocal) {
+    // 2. Consulta de distancia del sensor ultrasónico cada 1.5 segundos usando Socket directo
+    LaunchedEffect(usarCamaraLocal, wifiNetworkState) {
         if (!usarCamaraLocal) {
-            val distClient = OkHttpClient.Builder()
-                .connectTimeout(300, TimeUnit.MILLISECONDS)
-                .readTimeout(300, TimeUnit.MILLISECONDS)
-                .build()
-            val distRequest = Request.Builder().url(urlDistanceEsp32).build()
+            val candidateEndpoints = listOf(
+                Pair(81, "/distance"),
+                Pair(80, "/distance")
+            )
 
             while (isActive) {
                 withContext(Dispatchers.IO) {
-                    try {
-                        distClient.newCall(distRequest).execute().use { response ->
-                            val text = response.body?.string()?.trim()
-                            distanceCm = text?.toIntOrNull() ?: -1
+                    val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val wifiNet = wifiNetworkState ?: findWifiNetwork(context)
+                    if (wifiNet != null) {
+                        try {
+                            connectivityManager?.bindProcessToNetwork(wifiNet)
+                        } catch (_: Exception) {}
+                    }
+
+                    var success = false
+
+                    for (endpoint in candidateEndpoints) {
+                        var socket: Socket? = null
+                        try {
+                            socket = Socket()
+                            if (wifiNet != null) {
+                                try { wifiNet.bindSocket(socket) } catch (_: Exception) {}
+                            }
+                            socket.connect(InetSocketAddress("192.168.4.1", endpoint.first), 3000)
+
+                            val writer = socket.getOutputStream()
+                            val requestStr = "GET ${endpoint.second} HTTP/1.1\r\nHost: 192.168.4.1\r\nConnection: close\r\n\r\n"
+                            writer.write(requestStr.toByteArray(Charsets.US_ASCII))
+                            writer.flush()
+
+                            val dataInput = DataInputStream(BufferedInputStream(socket.getInputStream(), 1024))
+                            val statusLine = readHeaderLine(dataInput) ?: continue
+                            if (statusLine.contains("200")) {
+                                while (isActive) {
+                                    val header = readHeaderLine(dataInput) ?: break
+                                    if (header.isEmpty()) break
+                                }
+                                val bodyLine = readHeaderLine(dataInput) ?: ""
+                                val parsed = bodyLine.trim().toIntOrNull()
+                                if (parsed != null) {
+                                    distanceCm = parsed
+                                    success = true
+                                }
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            try { socket?.close() } catch (_: Exception) {}
                         }
-                    } catch (_: Exception) {
+                        if (success) break
+                    }
+                    if (!success) {
                         distanceCm = -1
                     }
                 }
-                delay(1000)
+                delay(1500)
             }
         } else {
             distanceCm = -1

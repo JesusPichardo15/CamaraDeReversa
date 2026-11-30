@@ -12,7 +12,7 @@ android {
     defaultConfig {
         applicationId = "com.example.camaradereversa"
         minSdk = 32
-        targetSdk = 37
+        targetSdk = 34
         versionCode = 1
         versionName = "1.0"
 
